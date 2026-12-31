@@ -1,473 +1,806 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""
-Doji -> Full-body candle scanner (15m) for a fixed list of 40 coins.
-Sends Telegram alerts (text + small chart) with an EMA based support / resistance.
+"""Hammer / Shooting Star reversal scanner for crypto + Toobit TradFi contracts.
 
-Usage:
-    python scanner.py              # normal run (used by GitHub Actions)
-    python scanner.py --dry-run    # print alerts, do not send, do not save state
-    python scanner.py --ping       # send a test message to Telegram
-    python scanner.py --selftest   # offline test with synthetic candles
+Alerts are sent after pattern close. Only signals explicitly confirmed by the user are tracked; all other alerts remain standalone.
 """
 from __future__ import annotations
-
-import argparse
-import io
-import json
-import os
-import random
-import sys
-import time
-from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+import argparse, io, json, os, sys, time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
-
 import requests
 
-# --------------------------------------------------------------------------
-# Settings (change here if you want)
-# --------------------------------------------------------------------------
-TF_SEC = 900                 # 15 minutes
-TF_LABEL = "M15"
-DOJI_MAX = 0.01              # doji: body <= 1% of the candle range (high-low)
-FULL_MIN = 0.80              # full body: body >= 80% of the candle range
-EMA_LENGTHS = (20, 50, 100, 200)   # support/resistance = nearest EMA below / above price
-LOOKBACK_BARS = 2            # also check the previous closed candle (protects against delayed runs)
-TREND_EMA = 200              # trend = price above / below this EMA
-TREND_ONLY = os.environ.get("TREND_ONLY", "0") == "1"   # 1 = send only signals that agree with the trend
-HTF_PERIODS = (("1H", 3600), ("4H", 14400))             # direction of the last closed higher-TF candles
-RSI_LEN = 14
-CHART_BARS = 60              # candles drawn in the chart image
-SEND_CHART = True
+# ---- Configuration ---------------------------------------------------------
+TIMEFRAMES = {
+    "15m": {"interval": "15m", "seconds": 900, "count": 2},
+    "1h":  {"interval": "1h",  "seconds": 3600, "count": 2},
+    "4h":  {"interval": "4h",  "seconds": 14400, "count": 1},
+    "1d":  {"interval": "1d",  "seconds": 86400, "count": 1},
+}
+# Top portion of the previous project's coin universe; lower-ranked tail removed.
+# For broader coverage, edit this list. Binance spot symbols are used for crypto.
+CRYPTO = [
+    "BTC", "ETH", "BNB", "XRP", "SOL", "TRX", "HYPE", "ZEC", "LEO", "DOGE",
+    "XMR", "LINK", "ADA", "XLM", "BCH", "LTC", "NEAR", "UNI", "AVAX", "SUI",
+    "TON", "HBAR", "TAO", "SHIB", "CRO", "ENA", "OKB", "PEPE", "QNT", "AAVE",
+]
+# Exact requested symbols. Toobit USDT-M contract metadata is checked at runtime.
+TRADFI = [
+    ("XAUUSDT", "طلا"), ("XAGUSDT", "نقره"),
+    ("OILBRENTUSDT", "نفت برنت"), ("OILWTIUSDT", "نفت WTI"),
+]
+BINANCE_BASES = ["https://data-api.binance.vision", "https://api.binance.com"]
+TOOBIT_BASE = "https://api.toobit.com"
 STATE_FILE = Path(__file__).with_name("state.json")
 TEHRAN = timezone(timedelta(hours=3, minutes=30))
-
-# Top 40 of CoinMarketCap (snapshot Dec 2026), stablecoins and gold tokens removed.
-# (ticker aliases separated by |, reference price used only as a sanity check
-#  so that a same-named but different coin on an exchange is not picked by mistake)
-COINS = [
-    ("BTC", 45500), ("ETH", 1500), ("BNB", 445), ("XRP", 0.77), ("SOL", 59),
-    ("TRX", 0.28), ("HYPE", 67), ("ZEC", 660), ("LEO", 8.9), ("DOGE", 0.048),
-    ("XMR", 372), ("LINK", 7.8), ("ADA", 0.13), ("XLM", 0.11), ("BCH", 181),
-    ("LTC", 43), ("CC", 0.08), ("NEAR", 2.3), ("UNI", 4.4), ("AVAX", 5.9),
-    ("SUI", 0.58), ("TON|GRAM", 0.76), ("HBAR", 0.047), ("TAO", 169), ("SHIB", 0.0000032),
-    ("CRO", 0.033), ("ENA", 0.126), ("OKB", 79), ("PEPE", 0.0000040), ("VVV", 31),
-    ("QNT", 122), ("AAVE", 94), ("M", 0.55), ("JST", 0.16), ("PUMP", None),
-    ("MORPHO", 1.66), ("PIEVERSE", 3.7), ("ASTER", 0.39), ("SKY", 0.04), ("DOT", 0.58),
-]
-
-# --------------------------------------------------------------------------
-# Market data (free public APIs, no key needed). Each returns ascending rows:
-# (open_time_sec, open, high, low, close)
-# --------------------------------------------------------------------------
-UA = {"User-Agent": "Mozilla/5.0 (compatible; doji-scanner/1.0)"}
+CHART_BARS = 55
+BTC_REPORT_INTERVAL = 3600  # مستقل از سیگنال‌ها؛ حداکثر یک گزارش در ساعت
+# Candle geometry: long shadow >= 2x body; body <=35% of range; opposite wick <=10%.
+MAX_BODY_RATIO = 0.35
+MIN_LONG_WICK_BODY = 2.0
+MAX_OPPOSITE_WICK = 0.10
+# Trend context: compare mean close of last 3 candles with prior 3 candles.
+TREND_BARS = 3
+# Technical risk model: ATR-buffered structural stop and nearest confirmed swing levels.
+ATR_PERIOD = 14
+STOP_ATR_BUFFER = 0.12
+PIVOT_LEFT = 3
+PIVOT_RIGHT = 3
+EMA_PERIODS = (20, 50, 100, 200)
+RSI_PERIOD = 14
+UA = {"User-Agent": "Mozilla/5.0 (compatible; reversal-pattern-scanner/2.0)"}
+SESSION = requests.Session()
+SESSION.headers.update(UA)
 
 
-def _get(url, params=None):
-    r = requests.get(url, params=params, headers=UA, timeout=15)
+def get_json(url, params=None):
+    r = SESSION.get(url, params=params, timeout=18)
     r.raise_for_status()
     return r.json()
 
 
-def _klines_binance_style(url, base):
-    d = _get(url, {"symbol": f"{base}USDT", "interval": "15m", "limit": 500})
-    return [(int(k[0]) // 1000, float(k[1]), float(k[2]), float(k[3]), float(k[4])) for k in d]
+def fetch_binance(symbol: str, interval: str):
+    last_err = None
+    for base in BINANCE_BASES:
+        try:
+            data = get_json(base + "/api/v3/klines", {"symbol": symbol, "interval": interval, "limit": 100})
+            return [(int(k[0]) // 1000, float(k[1]), float(k[2]), float(k[3]), float(k[4]), float(k[5])) for k in data]
+        except Exception as e:
+            last_err = e
+    raise RuntimeError(f"Binance {symbol} {interval}: {last_err}")
 
 
-def fetch_binance(base):  # data-api.binance.vision works from US servers too
-    return _klines_binance_style("https://data-api.binance.vision/api/v3/klines", base)
+def toobit_contract_map():
+    """Return active contract symbols keyed by normalized contract/index names."""
+    data = get_json(TOOBIT_BASE + "/api/v1/exchangeInfo")
+    contracts = data.get("contracts", []) if isinstance(data, dict) else []
+    result = {}
+    for c in contracts:
+        if c.get("status") not in ("TRADING", "ONLINE"):
+            continue
+        for key in (c.get("symbol"), c.get("symbolName"), c.get("index"), c.get("underlying")):
+            if key:
+                result[str(key).upper().replace("-", "").replace("_", "")] = c.get("symbol")
+    return result
 
 
-def fetch_okx(base):
-    d = _get("https://www.okx.com/api/v5/market/candles",
-             {"instId": f"{base}-USDT", "bar": "15m", "limit": 300})
-    if d.get("code") != "0":
-        raise ValueError(d)
-    return sorted((int(k[0]) // 1000, float(k[1]), float(k[2]), float(k[3]), float(k[4]))
-                  for k in d["data"])
+def resolve_toobit_symbol(requested: str, contract_map: dict):
+    key = requested.upper().replace("-", "").replace("_", "")
+    return contract_map.get(key) or contract_map.get(key.replace("USDT", ""))
 
 
-def fetch_gate(base):
-    d = _get("https://api.gateio.ws/api/v4/spot/candlesticks",
-             {"currency_pair": f"{base}_USDT", "interval": "15m", "limit": 500})
-    # [t, quote_vol, close, high, low, open, ...]
-    return sorted((int(k[0]), float(k[5]), float(k[3]), float(k[4]), float(k[2])) for k in d)
+def fetch_toobit(symbol: str, interval: str, limit: int = 100):
+    data = get_json(TOOBIT_BASE + "/quote/v1/klines", {"symbol": symbol, "interval": interval, "limit": limit})
+    if isinstance(data, dict):
+        data = data.get("data", [])
+    # Toobit kline format: [openTime, open, high, low, close, volume, ...]
+    rows = [(int(k[0]) // 1000, float(k[1]), float(k[2]), float(k[3]), float(k[4]), float(k[5])) for k in data]
+    return sorted(rows, key=lambda x: x[0])
 
 
-def fetch_kucoin(base):
-    d = _get("https://api.kucoin.com/api/v1/market/candles",
-             {"symbol": f"{base}-USDT", "type": "15min"})
-    if d.get("code") != "200000":
-        raise ValueError(d)
-    # [time, open, close, high, low, ...]
-    return sorted((int(k[0]), float(k[1]), float(k[3]), float(k[4]), float(k[2]))
-                  for k in d["data"])
+def closed_candles(rows, seconds, now=None):
+    now = now or time.time()
+    return [r for r in rows if r[0] + seconds <= now]
 
 
-def fetch_mexc(base):
-    return _klines_binance_style("https://api.mexc.com/api/v3/klines", base)
+def trend_direction(candles, idx):
+    """-1 prior downtrend, +1 prior uptrend, 0 unclear; excludes pattern candles."""
+    prior = candles[:idx]
+    if len(prior) < TREND_BARS * 2:
+        return 0
+    older = [x[4] for x in prior[-TREND_BARS * 2:-TREND_BARS]]
+    recent = [x[4] for x in prior[-TREND_BARS:]]
+    a, b = sum(older) / len(older), sum(recent) / len(recent)
+    if b < a * 0.999:
+        return -1
+    if b > a * 1.001:
+        return 1
+    return 0
 
 
-SOURCES = [("Binance", fetch_binance), ("OKX", fetch_okx), ("Gate", fetch_gate),
-           ("KuCoin", fetch_kucoin), ("MEXC", fetch_mexc)]
-
-
-def fetch_coin(spec):
-    names, ref = spec
-    now = time.time()
-    for alias in names.split("|"):
-        for src, fn in SOURCES:
-            try:
-                rows = fn(alias)
-            except Exception:
-                continue
-            if len(rows) < 60 or now - rows[-1][0] > 3 * 3600:
-                continue  # too little data or dead market
-            last = rows[-1][4]
-            if ref and not (ref / 3 <= last <= ref * 3):
-                continue  # probably a different coin with the same ticker
-            return {"coin": alias, "source": src, "candles": rows}
+def classify_candle(c):
+    _, o, h, l, close, *_ = c
+    rng = h - l
+    if rng <= 0:
+        return None
+    body = abs(close - o)
+    if body / rng > MAX_BODY_RATIO:
+        return None
+    # Avoid treating exact dojis as strong hammer/star signals.
+    if body / rng < 0.015:
+        return None
+    upper = h - max(o, close)
+    lower = min(o, close) - l
+    if lower >= MIN_LONG_WICK_BODY * body and upper / rng <= MAX_OPPOSITE_WICK:
+        return "HAMMER"
+    if upper >= MIN_LONG_WICK_BODY * body and lower / rng <= MAX_OPPOSITE_WICK:
+        return "SHOOTING_STAR"
     return None
 
 
-# --------------------------------------------------------------------------
-# Logic
-# --------------------------------------------------------------------------
-def body_ratio(c):
-    _, o, h, l, cl = c
-    rng = h - l
-    return abs(cl - o) / rng if rng > 0 else None
-
-
-def ema_series(values, n):
-    out = [None] * len(values)
-    if len(values) < n:
-        return out
-    e = sum(values[:n]) / n
-    out[n - 1] = e
-    k = 2.0 / (n + 1)
-    for i in range(n, len(values)):
-        e = values[i] * k + e * (1 - k)
-        out[i] = e
+def true_ranges(candles):
+    out=[]
+    for i,c in enumerate(candles):
+        prev=candles[i-1][4] if i else c[4]
+        out.append(max(c[2]-c[3], abs(c[2]-prev), abs(c[3]-prev)))
     return out
 
 
-def rsi_series(values, n=RSI_LEN):
-    out = [None] * len(values)
-    if len(values) <= n:
-        return out
-    gains = [max(values[i] - values[i - 1], 0) for i in range(1, n + 1)]
-    losses = [max(values[i - 1] - values[i], 0) for i in range(1, n + 1)]
-    ag, al = sum(gains) / n, sum(losses) / n
-    out[n] = 100.0 if al == 0 else 100 - 100 / (1 + ag / al)
-    for i in range(n + 1, len(values)):
-        d = values[i] - values[i - 1]
-        ag = (ag * (n - 1) + max(d, 0)) / n
-        al = (al * (n - 1) + max(-d, 0)) / n
-        out[i] = 100.0 if al == 0 else 100 - 100 / (1 + ag / al)
+def atr_value(candles, period=ATR_PERIOD):
+    trs=true_ranges(candles)
+    sample=trs[-period:]
+    return sum(sample)/len(sample) if sample else 0.0
+
+
+def pivot_levels(candles, left=PIVOT_LEFT, right=PIVOT_RIGHT):
+    highs,lows=[],[]
+    for i in range(left, len(candles)-right):
+        window=candles[i-left:i+right+1]
+        if candles[i][2] >= max(x[2] for x in window): highs.append(candles[i][2])
+        if candles[i][3] <= min(x[3] for x in window): lows.append(candles[i][3])
+    return sorted(set(highs)),sorted(set(lows))
+
+
+def technical_targets(candles, side, entry, stop):
+    # Use only confirmed pivots before the final signal candle.
+    highs,lows=pivot_levels(candles[:-1] if len(candles)>1 else candles)
+    atr=max(atr_value(candles), entry*0.0005)
+    min_gap=max(entry*0.0002, atr*0.10)
+    if side=='LONG':
+        levels=sorted(x for x in highs if x>entry+min_gap)
+        tp1=levels[0] if levels else entry+max(atr,abs(entry-stop))
+        tp2=levels[1] if len(levels)>1 else entry+max(1.8*atr,1.5*abs(entry-stop))
+    else:
+        levels=sorted((x for x in lows if x<entry-min_gap),reverse=True)
+        tp1=levels[0] if levels else entry-max(atr,abs(entry-stop))
+        tp2=levels[1] if len(levels)>1 else entry-max(1.8*atr,1.5*abs(entry-stop))
+    if side=='LONG': tp2=max(tp2,tp1+max(atr*0.25,entry*0.0002))
+    else: tp2=min(tp2,tp1-max(atr*0.25,entry*0.0002))
+    return tp1,tp2,('پیوت‌های حمایت/مقاومت' if levels else 'برآورد ATR؛ پیوت معتبر نزدیک یافت نشد')
+
+
+def ema_series(values, period):
+    if not values: return []
+    alpha=2.0/(period+1.0); out=[values[0]]
+    for v in values[1:]: out.append(alpha*v+(1-alpha)*out[-1])
     return out
 
 
-def htf_direction(closed, period, ref_ts):
-    """+1 / -1 = last fully closed higher-TF candle (ended at or before ref_ts) was up / down; 0 = unknown."""
-    need = period // TF_SEC
-    buckets = {}
-    for c in closed:
-        buckets.setdefault(c[0] // period * period, []).append(c)
-    ok = [s for s, rows in buckets.items() if s + period <= ref_ts and len(rows) == need]
-    if not ok:
-        return 0
-    rows = sorted(buckets[max(ok)])
-    o, c = rows[0][1], rows[-1][4]
-    return 1 if c > o else -1 if c < o else 0
+def rsi_series(values, period=RSI_PERIOD):
+    result=[None]*len(values)
+    if len(values)<=period: return result
+    changes=[values[i]-values[i-1] for i in range(1,len(values))]
+    gains=[max(x,0.0) for x in changes]; losses=[max(-x,0.0) for x in changes]
+    ag=sum(gains[:period])/period; al=sum(losses[:period])/period
+    result[period]=100.0 if al==0 else 100-100/(1+ag/al)
+    for i in range(period+1,len(values)):
+        ag=(ag*(period-1)+gains[i-1])/period; al=(al*(period-1)+losses[i-1])/period
+        result[i]=100.0 if al==0 else 100-100/(1+ag/al)
+    return result
 
 
-def find_signals(candles, now=None):
-    """Return signals found on the last LOOKBACK_BARS closed candles (oldest first)."""
-    now = now or time.time()
-    closed = [c for c in candles if c[0] + TF_SEC <= now]
-    if len(closed) < 3:
-        return [], closed, {}
-    closes = [c[4] for c in closed]
-    emas = {n: ema_series(closes, n) for n in EMA_LENGTHS}
-    emas.setdefault(TREND_EMA, ema_series(closes, TREND_EMA))
-    rsi = rsi_series(closes)
-    signals = []
-    for off in range(LOOKBACK_BARS - 1, -1, -1):
-        i = len(closed) - 1 - off
-        if i < 1:
-            continue
-        prev, last = closed[i - 1], closed[i]
-        pr, lr = body_ratio(prev), body_ratio(last)
-        if pr is None or lr is None or pr > DOJI_MAX or lr < FULL_MIN:
-            continue
-        price = last[4]
-        sup = res = None  # (ema_len, value)
-        for n in EMA_LENGTHS:
-            v = emas[n][i]
-            if v is None:
-                continue
-            if v < price and (sup is None or v > sup[1]):
-                sup = (n, v)
-            if v > price and (res is None or v < res[1]):
-                res = (n, v)
-        up = last[4] > last[1]
-        te = emas[TREND_EMA][i]
-        trend = None if te is None else ("with" if (up and price > te) or (not up and price < te) else "counter")
-        if TREND_ONLY and trend != "with":
-            continue
-        htf = {name: htf_direction(closed, per, last[0]) for name, per in HTF_PERIODS}
-        signals.append({"idx": i, "ts": last[0], "up": up, "close": price,
-                        "body_pct": lr * 100, "doji_pct": pr * 100,
-                        "support": sup, "resistance": res,
-                        "trend": trend, "htf": htf, "rsi": rsi[i]})
-    return signals, closed, emas
+def session_vwap(candles):
+    vals=[]; day0=None; pv=vol=0.0
+    for c in candles:
+        day=datetime.fromtimestamp(c[0],timezone.utc).date()
+        if day!=day0: day0=day; pv=vol=0.0
+        typical=(c[2]+c[3]+c[4])/3.0; volume=max(c[5],0.0)
+        pv+=typical*volume; vol+=volume
+        vals.append(pv/vol if vol else typical)
+    return vals
 
 
-def fmt(p):
-    if p is None:
-        return "-"
-    if p >= 100:
-        return f"{p:,.2f}"
-    if p >= 1:
-        return f"{p:.4f}"
-    if p >= 0.01:
-        return f"{p:.6f}".rstrip("0")
-    return f"{p:.10f}".rstrip("0")
+def detect_pattern(candles, tf, now=None):
+    seconds = TIMEFRAMES[tf]["seconds"]
+    closed = closed_candles(candles, seconds, now)
+    need = TIMEFRAMES[tf]["count"]
+    if len(closed) < max(need + TREND_BARS * 2, 8):
+        return None, closed
+    tail = closed[-need:]
+    types = [classify_candle(c) for c in tail]
+    if not all(t == types[0] for t in types) or types[0] is None:
+        return None, closed
+    first_idx = len(closed) - need
+    trend = trend_direction(closed, first_idx)
+    if types[0] == "HAMMER" and trend != -1:
+        return None, closed
+    if types[0] == "SHOOTING_STAR" and trend != 1:
+        return None, closed
+    # Entry = close of final pattern candle. SL beyond the full pattern extreme
+    # with ATR volatility buffer; targets follow confirmed swing structure.
+    entry=tail[-1][4]
+    pattern_high=max(c[2] for c in tail); pattern_low=min(c[3] for c in tail)
+    atr=max(atr_value(closed),entry*0.0005)
+    if types[0]=="HAMMER":
+        side="LONG"; stop=pattern_low-atr*STOP_ATR_BUFFER
+    else:
+        side="SHORT"; stop=pattern_high+atr*STOP_ATR_BUFFER
+    if (side=="LONG" and stop>=entry) or (side=="SHORT" and stop<=entry): return None,closed
+    tp1,tp2,target_basis=technical_targets(closed,side,entry,stop)
+    return {"kind":types[0],"side":side,"tf":tf,"count":need,"ts":tail[-1][0],
+            "entry":entry,"sl":stop,"tp1":tp1,"tp2":tp2,"pattern_high":pattern_high,
+            "pattern_low":pattern_low,"trend":trend,"candles":tail,"atr":atr,
+            "target_basis":target_basis},closed
 
 
-def tehran(ts):
-    return datetime.fromtimestamp(ts, TEHRAN).strftime("%H:%M")
+def fmt(x):
+    if x is None: return "-"
+    if abs(x) >= 1000: return f"{x:,.2f}"
+    if abs(x) >= 1: return f"{x:.5f}".rstrip("0").rstrip(".")
+    if abs(x) >= 0.01: return f"{x:.7f}".rstrip("0").rstrip(".")
+    return f"{x:.10f}".rstrip("0").rstrip(".")
 
 
-def build_message(sig, coin, source):
-    icon, kind = ("🟢", "صعودی") if sig["up"] else ("🔴", "نزولی")
-    sup, res = sig["support"], sig["resistance"]
-    sup_t = f"🛡 حمایت (EMA{sup[0]}): <code>{fmt(sup[1])}</code>" if sup else "🛡 حمایت: هیچ EMA زیر قیمت نیست"
-    res_t = f"🚧 مقاومت (EMA{res[0]}): <code>{fmt(res[1])}</code>" if res else "🚧 مقاومت: هیچ EMA بالای قیمت نیست"
-    closed_at = tehran(sig["ts"] + TF_SEC)
-    trend_t = {"with": f"✅ هم‌جهت با روند (EMA{TREND_EMA})",
-               "counter": f"⚠️ خلاف روند (EMA{TREND_EMA})"}.get(sig["trend"], "روند: نامشخص")
-    arrow = {1: "▲", -1: "▼", 0: "؟"}
-    htf_t = "  ".join(f"{name} {arrow[d]}" for name, d in sig["htf"].items())
-    rsi_t = f"RSI: {sig['rsi']:.0f}" if sig.get("rsi") is not None else "RSI: -"
+def local_time(ts):
+    return datetime.fromtimestamp(ts, TEHRAN).strftime("%Y-%m-%d %H:%M")
+
+
+def btc_timeframe_snapshot(rows, tf, now=None):
+    """Descriptive BTC context only; never participates in pattern filtering."""
+    seconds = TIMEFRAMES[tf]["seconds"]
+    candles = closed_candles(rows, seconds, now)
+    if len(candles) < 205:
+        raise RuntimeError(f"برای محاسبه قابل‌اتکاتر EMA200 در BTC/{tf} حداقل ۲۰۵ کندل بسته‌شده لازم است؛ دریافت‌شده: {len(candles)}")
+    closes = [c[4] for c in candles]
+    latest = closes[-1]
+    ema = {n: ema_series(closes, n)[-1] for n in EMA_PERIODS}
+    rsi_values = rsi_series(closes)
+    rsi = rsi_values[-1]
+    atr = atr_value(candles)
+    highs, lows = pivot_levels(candles)
+    supports = [x for x in lows if x < latest]
+    resistances = [x for x in highs if x > latest]
+    support = max(supports) if supports else None
+    resistance = min(resistances) if resistances else None
+    ema50_prev = ema_series(closes[:-5], 50)[-1] if len(closes) > 55 else ema[50]
+    if latest > ema[50] and ema[50] > ema[200] and ema[50] >= ema50_prev:
+        bias = "صعودی"
+    elif latest < ema[50] and ema[50] < ema[200] and ema[50] <= ema50_prev:
+        bias = "نزولی"
+    else:
+        bias = "خنثی / ترکیبی"
+    if rsi is None:
+        rsi_text = "نامشخص"
+    else:
+        rsi_text = f"{rsi:.1f}"
+    return {
+        "tf": tf, "close": latest, "bias": bias, "rsi": rsi_text,
+        "ema20": ema[20], "ema50": ema[50], "ema100": ema[100], "ema200": ema[200],
+        "atr": atr, "support": support, "resistance": resistance,
+        "candle_ts": candles[-1][0],
+    }
+
+
+def build_btc_market_report(contract_map, now=None):
+    """Four-timeframe BTC briefing. Deliberately isolated from signal generation."""
+    symbol = resolve_toobit_symbol("BTCUSDT", contract_map)
+    if not symbol:
+        raise RuntimeError("قرارداد BTCUSDT در فهرست فعال Toobit پیدا نشد")
+    snapshots = []
+    for tf in ("15m", "1h", "4h", "1d"):
+        rows = fetch_toobit(symbol, TIMEFRAMES[tf]["interval"], limit=300)
+        snapshots.append(btc_timeframe_snapshot(rows, tf, now))
+    daily = snapshots[-1]
+    lines = [
+        "₿ <b>گزارش اختصاصی Superstar | بیت‌کوین</b>",
+        f"منبع: Toobit USDT-M | نماد: <code>{symbol}</code>",
+        f"قیمت آخرین کندل بسته‌شده روزانه: <code>{fmt(daily['close'])}</code>",
+        "━━━━━━━━━━━━━━",
+    ]
+    labels = {"15m": "۱۵ دقیقه", "1h": "۱ ساعت", "4h": "۴ ساعت", "1d": "روزانه"}
+    for snap in snapshots:
+        lines.append(
+            f"<b>{labels[snap['tf']]}:</b> گرایش {snap['bias']} | RSI(14): {snap['rsi']}"
+        )
+        lines.append(
+            f"EMA20: {fmt(snap['ema20'])} | EMA50: {fmt(snap['ema50'])} | "
+            f"EMA100: {fmt(snap['ema100'])} | EMA200: {fmt(snap['ema200'])}"
+        )
+        lines.append(
+            f"حمایت ساختاری نزدیک: {fmt(snap['support'])} | مقاومت ساختاری نزدیک: {fmt(snap['resistance'])}"
+        )
+    lines.extend([
+        "━━━━━━━━━━━━━━",
+        f"🧭 <b>جهت تایم‌فریم روزانه: {daily['bias']}</b>",
+        "این گزارش صرفاً زمینه تحلیلی BTC است؛ سیگنال Hammer/Shooting Star را تأیید یا رد نمی‌کند.",
+        "RSI، EMA و سطوح پیوت در این گزارش توصیفی‌اند؛ داده سفارشات/رفتار نهنگ‌ها در این نسخه دریافت نمی‌شود.",
+        "⚠️ داده‌ها از آخرین کندل‌های بسته‌شده‌اند و پایش با فاصله اجرای GitHub Actions انجام می‌شود.",
+    ])
+    return "\n".join(lines)
+
+
+def build_message(sig, label, symbol, source):
+    hammer = sig["kind"] == "HAMMER"
+    pattern_fa = "چکش صعودی" if hammer else "ستاره دنباله‌دار نزولی"
+    side_fa = "خرید (LONG)" if hammer else "فروش (SHORT)"
     return "\n".join([
-        f"{icon} <b>{coin}/USDT</b> · {TF_LABEL}",
-        f"دوجی ← کندل فول‌بادی {kind}",
-        f"بدنه کندل: {sig['body_pct']:.0f}٪ | بدنه دوجی: {sig['doji_pct']:.2f}٪",
-        f"قیمت بسته‌شدن: <code>{fmt(sig['close'])}</code>",
-        trend_t,
-        f"تایم بالاتر (آخرین کندل بسته‌شده): {htf_t}",
-        sup_t,
-        res_t,
-        f"{rsi_t}",
-        f"⏰ بسته شدن کندل: {closed_at} (وقت تهران) · منبع: {source}",
+        f"{'🟢' if hammer else '🔴'} <b>سیگنال جدید {side_fa}</b>",
+        f"دارایی: <b>{label}</b>  |  نماد: <code>{symbol}</code>",
+        f"الگو: {pattern_fa} ({sig['count']} کندل متوالی)",
+        f"تایم‌فریم: <b>{sig['tf']}</b>",
+        "━━━━━━━━━━━━━━",
+        f"🎯 ورود پیشنهادی: <code>{fmt(sig['entry'])}</code>",
+        f"🛑 حد ضرر (SL): <code>{fmt(sig['sl'])}</code>",
+        f"🥇 حد سود اول (نزدیک‌ترین سطح تکنیکال): <code>{fmt(sig['tp1'])}</code>",
+        f"🥈 حد سود دوم (سطح تکنیکال بعدی/برآورد نوسان): <code>{fmt(sig['tp2'])}</code>",
+        f"🧭 مبنای هدف‌ها: {sig.get('target_basis', 'ساختار بازار')}",
+        "━━━━━━━━━━━━━━",
+        f"📍 محدوده الگو: {fmt(sig['pattern_low'])} تا {fmt(sig['pattern_high'])}",
+        f"🕒 بسته‌شدن الگو: {local_time(sig['ts'] + TIMEFRAMES[sig['tf']]['seconds'])} به وقت تهران",
+        f"📡 منبع داده: {source}",
+        "ℹ️ فقط با انتخاب «وارد معامله شدم» این پوزیشن پیگیری می‌شود؛ ربات سفارش واقعی ثبت نمی‌کند.",
     ])
 
 
-def make_chart(coin, closed, emas, sig):
+def make_chart(candles, sig, title):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from matplotlib.patches import Rectangle
-
-    start = max(0, len(closed) - CHART_BARS)
-    win = closed[start:]
-    lo = min(c[3] for c in win)
-    hi = max(c[2] for c in win)
-    pad = (hi - lo) * 0.08 or hi * 0.01
-    min_body = (hi - lo) * 0.003
-
-    bg, fg = "#131722", "#d1d4dc"
-    fig, (ax, axr) = plt.subplots(2, 1, figsize=(8, 6), dpi=110, sharex=True,
-                                  gridspec_kw={"height_ratios": [3.2, 1], "hspace": 0.05})
-    fig.patch.set_facecolor(bg)
-    ax.set_facecolor(bg)
-    axr.set_facecolor(bg)
-    for x, (ts, o, h, l, c) in enumerate(win):
-        col = "#26a69a" if c >= o else "#ef5350"
-        ax.vlines(x, l, h, color=col, linewidth=1)
-        ax.add_patch(Rectangle((x - 0.32, min(o, c)), 0.64, max(abs(c - o), min_body),
-                               facecolor=col, edgecolor=col))
-    palette = {20: "#f7c948", 50: "#42a5f5", 100: "#ab47bc", 200: "#ffffff"}
-    for n in EMA_LENGTHS:
-        ys = emas[n][start:]
-        pts = [(x, y) for x, y in enumerate(ys) if y is not None]
-        if pts:
-            ax.plot([p[0] for p in pts], [p[1] for p in pts], color=palette.get(n, "#999"),
-                    linewidth=1, alpha=0.8, label=f"EMA{n}")
-    sx = sig["idx"] - start
-    if sx >= 1:
-        ax.axvspan(sx - 1.5, sx + 0.5, color="#ffeb3b", alpha=0.10)
-    for lvl, col, name in ((sig["support"], "#00e676", "S"), (sig["resistance"], "#ff5252", "R")):
-        if lvl:
-            ax.axhline(lvl[1], color=col, linestyle="--", linewidth=1.1)
-            ax.text(len(win) - 0.5, lvl[1], f" {name} EMA{lvl[0]}  {fmt(lvl[1])}", color=col,
-                    va="bottom", ha="right", fontsize=8)
-    ax.set_xlim(-1, len(win) + 0.5)
-    ax.set_ylim(lo - pad, hi + pad)
-    # RSI panel
-    rs = rsi_series([c[4] for c in closed])[start:]
-    pts = [(x, y) for x, y in enumerate(rs) if y is not None]
-    if pts:
-        axr.plot([p[0] for p in pts], [p[1] for p in pts], color="#b39ddb", linewidth=1.2)
-    for lvl in (30, 70):
-        axr.axhline(lvl, color="#787b86", linestyle=":", linewidth=0.8)
-    if sx >= 1:
-        axr.axvspan(sx - 1.5, sx + 0.5, color="#ffeb3b", alpha=0.10)
-    axr.set_ylim(0, 100)
-    axr.set_yticks([30, 50, 70])
-    axr.text(0.5, 92, f"RSI {RSI_LEN}", color=fg, fontsize=8, va="top")
-    ticks = list(range(0, len(win), 10))
-    axr.set_xticks(ticks)
-    axr.set_xticklabels([tehran(win[t][0]) for t in ticks], color=fg, fontsize=8)
-    for a in (ax, axr):
-        a.tick_params(axis="y", colors=fg, labelsize=8)
-        a.yaxis.tick_right()
-        a.grid(color="#2a2e39", linewidth=0.5)
-        for s in a.spines.values():
-            s.set_color("#2a2e39")
-    ax.tick_params(axis="x", labelbottom=False)
-    ax.set_title(f"{coin}/USDT  {TF_LABEL}   (Tehran time)", color=fg, fontsize=11, loc="left")
-    leg = ax.legend(loc="upper left", fontsize=7, facecolor=bg, edgecolor="#2a2e39")
-    for t in leg.get_texts():
-        t.set_color(fg)
-    buf = io.BytesIO()
-    fig.savefig(buf, format="png", facecolor=bg, bbox_inches="tight")
-    plt.close(fig)
+    win=candles[-CHART_BARS:]; offset=len(candles)-len(win)
+    all_closes=[c[4] for c in candles]
+    closes=[c[4] for c in win]; x=list(range(len(win)))
+    lo=min(c[3] for c in win); hi=max(c[2] for c in win)
+    pad=(hi-lo)*0.12 or max(hi*0.01,0.01)
+    fig,(ax,rax)=plt.subplots(2,1,figsize=(10,7),dpi=130,sharex=True,
+                              gridspec_kw={"height_ratios":[3.3,1]})
+    bg,fg="#131722","#d1d4dc"; fig.patch.set_facecolor(bg)
+    for axis in (ax,rax):
+        axis.set_facecolor(bg); axis.tick_params(colors=fg,labelsize=8)
+        axis.grid(color="#2a2e39",linewidth=.5)
+        for sp in axis.spines.values(): sp.set_color("#2a2e39")
+    for i,c in enumerate(win):
+        _,o,h,l,cl,*_=c; col="#26a69a" if cl>=o else "#ef5350"
+        ax.vlines(i,l,h,color=col,linewidth=1.15)
+        ax.add_patch(Rectangle((i-.32,min(o,cl)),.64,max(abs(cl-o),(hi-lo)*.001),facecolor=col,edgecolor=col))
+    colors={20:"#f5c542",50:"#42a5f5",100:"#ab80ff",200:"#ff8a65"}
+    for period in EMA_PERIODS:
+        full_ema=ema_series(all_closes,period)
+        ax.plot(x,full_ema[-len(win):],color=colors[period],linewidth=1.05,label=f"EMA {period}")
+    ax.plot(x,session_vwap(candles)[-len(win):],color="#f06292",linewidth=1.2,linestyle="-.",label="VWAP")
+    first=len(candles)-sig["count"]-offset; last=len(candles)-1-offset
+    ax.axvspan(first-.5,last+.5,color="#ffeb3b",alpha=.16)
+    levels=[(sig["entry"],"ENTRY","#42a5f5"),(sig["sl"],"SL","#ff5252"),
+            (sig["tp1"],"TP1","#00e676"),(sig["tp2"],"TP2","#69f0ae")]
+    for y,name,color in levels:
+        ax.axhline(y,color=color,linestyle="--",linewidth=.9)
+        ax.text(len(win)-.35,y,f" {name} {fmt(y)}",color=color,fontsize=7,ha="right",va="bottom")
+    ax.set_ylim(lo-pad,hi+pad); ax.set_xlim(-1,len(win)+.5)
+    ax.set_title(f"{title} | {sig['tf']} | {sig['kind']}",color=fg,loc="left")
+    ax.legend(loc="upper left",fontsize=7,ncol=3,facecolor=bg,edgecolor="#444",labelcolor=fg)
+    rsi=rsi_series(all_closes)[-len(win):]
+    rax.plot(x,[v if v is not None else float("nan") for v in rsi],color="#ffd54f",linewidth=1.15,label=f"RSI {RSI_PERIOD}")
+    for y,col in [(70,"#ef5350"),(50,"#777777"),(30,"#26a69a")]: rax.axhline(y,color=col,linestyle="--" if y!=50 else ":",linewidth=.8)
+    rax.set_ylim(0,100); rax.set_ylabel("RSI",color=fg,fontsize=8)
+    rax.legend(loc="upper left",fontsize=7,facecolor=bg,edgecolor="#444",labelcolor=fg)
+    fig.tight_layout(); buf=io.BytesIO(); fig.savefig(buf,format="png",facecolor=bg,bbox_inches="tight"); plt.close(fig)
     return buf.getvalue()
 
-
-def tg_send(token, chat_id, text, photo=None):
-    base = f"https://api.telegram.org/bot{token}"
+def tg_send(token, chat_id, text, photo=None, reply_markup=None):
+    base=f"https://api.telegram.org/bot{token}"
     if photo:
-        r = requests.post(f"{base}/sendPhoto",
-                          data={"chat_id": chat_id, "caption": text, "parse_mode": "HTML"},
-                          files={"photo": ("chart.png", photo, "image/png")}, timeout=30)
-        if r.ok:
-            return True
-        print("sendPhoto failed, falling back to text:", r.text[:200])
-    r = requests.post(f"{base}/sendMessage",
-                      data={"chat_id": chat_id, "text": text, "parse_mode": "HTML",
-                            "disable_web_page_preview": True}, timeout=30)
-    if not r.ok:
-        print("sendMessage failed:", r.text[:200])
+        r=SESSION.post(base+"/sendPhoto", data={"chat_id":chat_id,"caption":text,"parse_mode":"HTML", **({"reply_markup": json.dumps(reply_markup, ensure_ascii=False)} if reply_markup else {})}, files={"photo":("signal.png",photo,"image/png")}, timeout=35)
+        if r.ok: return True
+        print("sendPhoto failed:", r.text[:250])
+    r=SESSION.post(base+"/sendMessage", data={"chat_id":chat_id,"text":text,"parse_mode":"HTML","disable_web_page_preview":True, **({"reply_markup": json.dumps(reply_markup, ensure_ascii=False)} if reply_markup else {})}, timeout=25)
+    if not r.ok: print("sendMessage failed:",r.text[:250])
     return r.ok
 
 
 def load_state():
+    try: return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except Exception: return {}
+
+
+def save_state(state):
+    STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+
+
+def signal_keyboard(signal_id):
+    return {"inline_keyboard": [
+        [{"text": "✅ وارد معامله شدم؛ همراهی کن", "callback_data": f"enter|{signal_id}"}],
+        [{"text": "⏸ وارد نشدم", "callback_data": f"skip|{signal_id}"},
+         {"text": "❌ رد سیگنال", "callback_data": f"reject|{signal_id}"}],
+    ]}
+
+
+def tg_api(token, method, payload=None, timeout=20):
+    r = SESSION.post(f"https://api.telegram.org/bot{token}/{method}", json=payload or {}, timeout=timeout)
+    r.raise_for_status()
+    data = r.json()
+    if not data.get("ok"):
+        raise RuntimeError(f"Telegram {method}: {data}")
+    return data.get("result", [])
+
+
+def stop_advice_keyboard(signal_id):
+    return {"inline_keyboard": [[
+        {"text": "✅ تأیید پیشنهاد استاپ", "callback_data": f"slok|{signal_id}"},
+        {"text": "❌ رد پیشنهاد", "callback_data": f"slno|{signal_id}"},
+    ]]}
+
+
+def confirmed_swing(candles, side, entry_ts):
+    """Return latest post-entry confirmed higher-low/lower-high structure, if any."""
+    left = right = 2
+    end = len(candles) - right
+    candidates = []
+    for i in range(max(left, 1), end):
+        if candles[i][0] <= entry_ts:
+            continue
+        window = candles[i-left:i+right+1]
+        if side == "LONG" and candles[i][3] <= min(x[3] for x in window):
+            candidates.append((i, candles[i][3]))
+        elif side == "SHORT" and candles[i][2] >= max(x[2] for x in window):
+            candidates.append((i, candles[i][2]))
+    if len(candidates) < 2:
+        return None
+    prev_i, prev_price = candidates[-2]
+    cur_i, cur_price = candidates[-1]
+    if side == "LONG" and cur_price <= prev_price:
+        return None
+    if side == "SHORT" and cur_price >= prev_price:
+        return None
+    # Require price to have broken the local structure after the new swing formed.
+    after = candles[cur_i+right+1:]
+    if len(after) < 1:
+        return None
+    before = candles[max(0, cur_i-3):cur_i]
+    if not before:
+        return None
+    if side == "LONG" and max(x[2] for x in after) <= max(x[2] for x in before):
+        return None
+    if side == "SHORT" and min(x[3] for x in after) >= min(x[3] for x in before):
+        return None
+    return {"index": cur_i, "price": cur_price, "ts": candles[cur_i][0]}
+
+
+def smart_stop_proposal(pos, rows):
+    """Conservative, close-confirmed trailing proposal; never loosens an SL."""
+    seconds = TIMEFRAMES[pos["tf"]]["seconds"]
+    candles = closed_candles(rows, seconds)
+    if len(candles) < 25:
+        return None
+    long = pos["side"] == "LONG"
+    entry = float(pos.get("actual_entry", pos["entry"]))
+    current_sl = float(pos["sl"])
+    price = candles[-1][4]
+    risk = abs(entry - float(pos["initial_sl"]))
+    if risk <= 0:
+        return None
+    favorable = (price-entry) if long else (entry-price)
+    # Do not trail a fresh trade. Wait for meaningful progress first.
+    if favorable < 0.60 * risk:
+        return None
+    swing = confirmed_swing(candles, pos["side"], int(pos.get("created_at", 0)))
+    if not swing:
+        return None
+    atr = max(atr_value(candles), entry * 0.0005)
+    candidate = swing["price"] - 0.20*atr if long else swing["price"] + 0.20*atr
+    improves = candidate > current_sl if long else candidate < current_sl
+    safely_away = candidate < price - 0.10*atr if long else candidate > price + 0.10*atr
+    if not (improves and safely_away):
+        return None
+    return {"sl": candidate, "price": price, "swing_ts": swing["ts"],
+            "reason": "کف بالاترِ تأییدشده و شکست سقف ساختاری اخیر" if long else "سقف پایین‌ترِ تأییدشده و شکست کف ساختاری اخیر"}
+
+
+def parse_user_price(value):
+    """Parse a plain numeric entry price, including Persian/Arabic digits."""
+    trans = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+    cleaned = str(value).translate(trans).replace("٫", ".").replace(",", "").replace("٬", "").strip()
     try:
-        return json.loads(STATE_FILE.read_text())
-    except Exception:
-        return {}
+        price = float(cleaned)
+        return price if price > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def process_callbacks(token, chat_id, state):
+    """Poll signal/stop buttons and actual-entry replies; never sends exchange orders."""
+    offset = int(state.get("tg_offset", 0))
+    try:
+        updates = tg_api(token, "getUpdates", {"offset": offset, "timeout": 1,
+                         "allowed_updates": ["callback_query", "message"]}, timeout=8)
+    except Exception as e:
+        print("Telegram update polling failed:", e)
+        return
+    pending = state.setdefault("pending", {})
+    active = state.setdefault("active", {})
+    advice = state.setdefault("pending_advice", {})
+    awaiting = state.setdefault("awaiting_entry", {})
+    for upd in updates:
+        state["tg_offset"] = max(int(state.get("tg_offset", 0)), int(upd["update_id"]) + 1)
+        # Actual fill price is captured in a separate text reply after the Enter button.
+        message = upd.get("message") or {}
+        if message:
+            mchat = message.get("chat", {})
+            chat_key = str(mchat.get("id", ""))
+            sid_waiting = awaiting.get(chat_key)
+            if chat_key == str(chat_id) and sid_waiting:
+                price = parse_user_price(message.get("text", ""))
+                item = awaiting.get("_items", {}).get(sid_waiting)
+                if price is None:
+                    tg_api(token, "sendMessage", {"chat_id": chat_id,
+                        "text": "لطفاً فقط قیمت ورود واقعی را به شکل عددی بفرست؛ مثلاً 67250.5"})
+                elif item:
+                    active[sid_waiting] = {**item, "status": "active", "tp1_notified": False,
+                        "created_at": int(time.time()), "initial_sl": item["sl"],
+                        "actual_entry": price}
+                    awaiting.pop(chat_key, None)
+                    awaiting.get("_items", {}).pop(sid_waiting, None)
+                    tg_send(token, chat_id,
+                        f"✅ <b>معامله برای همراهی ثبت شد</b>\nقیمت ورود واقعی: <code>{fmt(price)}</code>\n"
+                        f"استاپ اولیه: <code>{fmt(item['sl'])}</code>\nاز این لحظه فقط همین معامله را پایش می‌کنم. تغییر سفارش در صرافی با خودت است.")
+                continue
+        cq = upd.get("callback_query") or {}
+        if not cq:
+            continue
+        msg = cq.get("message") or {}
+        if str(msg.get("chat", {}).get("id", "")) != str(chat_id):
+            continue
+        try:
+            action, sid = cq.get("data", "").split("|", 1)
+        except ValueError:
+            continue
+        response = None
+        if action in ("slok", "slno"):
+            proposal = advice.get(sid)
+            pos = active.get(sid)
+            if not proposal or not pos:
+                response = "این پیشنهاد دیگر فعال نیست."
+            elif action == "slok":
+                old_sl = float(pos["sl"]); new_sl = float(proposal["sl"])
+                long = pos["side"] == "LONG"
+                if (long and new_sl > old_sl) or ((not long) and new_sl < old_sl):
+                    pos["sl"] = new_sl
+                    pos["last_sl_update"] = int(time.time())
+                    response = f"استاپ پیشنهادی در وضعیت مشاوره‌ای ربات ثبت شد: {fmt(new_sl)}. خودت آن را در صرافی اعمال کن؛ ربات سفارش را تغییر نمی‌دهد."
+                else:
+                    response = "پیشنهاد نسبت به استاپ فعلی بهبود ندارد؛ تغییری ثبت نشد."
+                advice.pop(sid, None)
+            else:
+                advice.pop(sid, None)
+                response = "پیشنهاد استاپ رد شد؛ استاپ قبلی بدون تغییر باقی ماند."
+        else:
+            item = pending.get(sid)
+            if not item:
+                response = "این سیگنال دیگر در انتظار انتخاب نیست."
+            elif action == "enter":
+                pending.pop(sid, None)
+                awaiting[str(chat_id)] = sid
+                awaiting.setdefault("_items", {})[sid] = item
+                response = "برای محاسبه دقیق ریسک، قیمت ورود واقعی‌ات را به صورت یک عدد در پیام بعدی بفرست. اگر دقیقاً با ورود پیشنهادی یکی است، همان عدد را ارسال کن."
+            elif action in ("skip", "reject"):
+                pending.pop(sid, None)
+                response = "ثبت شد؛ این سیگنال پیگیری نخواهد شد."
+        if response:
+            try:
+                tg_api(token, "answerCallbackQuery", {"callback_query_id": cq["id"], "text": response[:190]})
+                tg_api(token, "sendMessage", {"chat_id": chat_id, "text": response})
+            except Exception as e:
+                print("callback response failed:", e)
+
+
+def monitor_confirmed_positions(token, chat_id, state):
+    """Monitor only user-accepted positions and issue approval-based stop advice."""
+    active = state.setdefault("active", {})
+    advice = state.setdefault("pending_advice", {})
+    for sid, pos in list(active.items()):
+        try:
+            rows = fetch_toobit(pos["source_symbol"], TIMEFRAMES[pos["tf"]]["interval"])
+            if not rows:
+                continue
+            candles = closed_candles(rows, TIMEFRAMES[pos["tf"]]["seconds"])
+            if not candles:
+                continue
+            price = candles[-1][4]
+            long = pos["side"] == "LONG"
+            sl, tp1, tp2 = float(pos["sl"]), float(pos["tp1"]), float(pos["tp2"])
+            if (long and price <= sl) or ((not long) and price >= sl):
+                tg_send(token, chat_id, f"🛑 <b>هشدار برخورد به حد ضرر ثبت‌شده</b>\n{pos['symbol']} | {pos['tf']}\nقیمت بسته‌شدن کندل: <code>{fmt(price)}</code>\nسطح SL: <code>{fmt(sl)}</code>\nوضعیت معامله را در صرافی بررسی کن؛ اجرای سفارش توسط ربات انجام نمی‌شود.")
+                active.pop(sid, None); advice.pop(sid, None)
+                continue
+            if (long and price >= tp2) or ((not long) and price <= tp2):
+                tg_send(token, chat_id, f"🏁 <b>قیمت به TP2 رسید</b>\n{pos['symbol']} | {pos['tf']}\nقیمت بسته‌شدن کندل: <code>{fmt(price)}</code>\nخروج را خودت در صرافی انجام بده؛ ربات سفارش نمی‌فرستد.")
+                active.pop(sid, None); advice.pop(sid, None)
+                continue
+            if (not pos.get("tp1_notified")) and ((long and price >= tp1) or ((not long) and price <= tp1)):
+                pos["tp1_notified"] = True
+                be = float(pos.get("actual_entry", pos["entry"]))
+                advice[sid] = {"sl": be, "price": price, "reason": "رسیدن قیمت به TP1؛ پیشنهاد انتقال استاپ به نقطه ورود برای حذف ریسک اولیه"}
+                msg = (f"🎯 <b>قیمت به TP1 رسید</b>\n{pos['symbol']} | {pos['tf']}\nقیمت بسته‌شدن کندل: <code>{fmt(price)}</code>\n"
+                       f"پیشنهاد استاپ جدید: <code>{fmt(be)}</code> (نقطه ورود)\nدلیل: رسیدن به هدف اول؛ برای حفظ سود و حذف ریسک اولیه.\n"
+                       "فقط با تأیید دکمه زیر، این سطح در وضعیت مشاوره‌ای ربات ثبت می‌شود. خودت باید آن را در صرافی اعمال کنی.")
+                tg_send(token, chat_id, msg, reply_markup=stop_advice_keyboard(sid))
+                continue
+            # One outstanding proposal at a time; no repeated alerts until user decides.
+            if sid not in advice:
+                proposal = smart_stop_proposal(pos, rows)
+                if proposal and int(pos.get("last_advice_swing_ts", 0)) != int(proposal["swing_ts"]):
+                    advice[sid] = proposal
+                    pos["last_advice_swing_ts"] = int(proposal["swing_ts"])
+                    msg = (f"🧭 <b>پیشنهاد هوشمند جابه‌جایی استاپ</b>\n{pos['symbol']} | {pos['tf']} | {pos['side']}\n"
+                           f"قیمت بسته‌شدن کندل: <code>{fmt(proposal['price'])}</code>\nاستاپ فعلی: <code>{fmt(sl)}</code>\n"
+                           f"استاپ پیشنهادی: <code>{fmt(proposal['sl'])}</code>\nدلیل تکنیکال: {proposal['reason']}؛ کف/سقف جدید پس از بسته‌شدن کندل‌ها تأیید شده و ساختار اخیر شکسته شده است.\n"
+                           "این فقط پیشنهاد است؛ با تأیید، سطح در ربات ثبت می‌شود و اجرای آن در صرافی با خودت است.")
+                    tg_send(token, chat_id, msg, reply_markup=stop_advice_keyboard(sid))
+        except Exception as e:
+            print(f"position monitor failed for {sid}: {e}")
+
+
+def scan_one(symbol, label, source_kind, source_symbol, tf, now):
+    if source_kind == "binance":
+        rows = fetch_binance(source_symbol, TIMEFRAMES[tf]["interval"])
+        source = "Binance Spot"
+    else:
+        rows = fetch_toobit(source_symbol, TIMEFRAMES[tf]["interval"])
+        source = "Toobit USDT-M"
+    sig, closed = detect_pattern(rows, tf, now)
+    return symbol, label, tf, sig, closed, source, source_symbol
 
 
 def run(dry=False):
-    token = os.environ.get("TELEGRAM_TOKEN", "")
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "")
-    if not dry and not (token and chat_id):
-        sys.exit("TELEGRAM_TOKEN / TELEGRAM_CHAT_ID are not set (use --dry-run to test).")
-
-    state = load_state()
-    with ThreadPoolExecutor(max_workers=8) as ex:
-        results = list(ex.map(fetch_coin, COINS))
-
-    missing, sent = [], 0
-    now = time.time()
-    for spec, res in zip(COINS, results):
-        if res is None:
-            missing.append(spec[0])
-            continue
-        coin = res["coin"]
-        signals, closed, emas = find_signals(res["candles"], now)
-        for sig in signals:
-            if state.get(coin, 0) >= sig["ts"]:
-                continue  # already alerted
-            text = build_message(sig, coin, res["source"])
-            if dry:
-                print(text, "\n" + "-" * 30)
-                continue
-            photo = None
-            if SEND_CHART:
-                try:
-                    photo = make_chart(coin, closed, emas, sig)
-                except Exception as e:  # chart is optional
-                    print("chart failed:", e)
-            if tg_send(token, chat_id, text, photo):
-                state[coin] = sig["ts"]
-                sent += 1
+    token=os.environ.get("TELEGRAM_TOKEN",""); chat_id=os.environ.get("TELEGRAM_CHAT_ID","")
+    if not dry and not (token and chat_id): sys.exit("TELEGRAM_TOKEN / TELEGRAM_CHAT_ID are not set")
+    now=time.time(); state=load_state(); jobs=[]; missing=[]
     if not dry:
-        STATE_FILE.write_text(json.dumps(state, indent=1, sort_keys=True))
-    print(f"coins ok: {len(COINS) - len(missing)}/{len(COINS)} | alerts sent: {sent}")
-    if missing:
-        print("no data for:", ", ".join(missing))
+        process_callbacks(token, chat_id, state)
+        monitor_confirmed_positions(token, chat_id, state)
+    try:
+        cmap=toobit_contract_map()
+        # Priority stage: BTC market context is prepared before the broad market scan.
+        if not dry and now - float(state.get("btc_report_ts", 0)) >= BTC_REPORT_INTERVAL:
+            try:
+                report = build_btc_market_report(cmap, now)
+                if tg_send(token, chat_id, report):
+                    state["btc_report_ts"] = int(now)
+            except Exception as e:
+                missing.append(f"BTC market report: {str(e)[:160]}")
+        # BTC signal scan runs first and completes before other instruments are submitted.
+        btc_symbol = resolve_toobit_symbol("BTCUSDT", cmap)
+        if btc_symbol:
+            for tf in TIMEFRAMES:
+                jobs.append(("BTCUSDT", "بیت‌کوین", "toobit", btc_symbol, tf))
+        else:
+            missing.append("BTCUSDT (قرارداد فعال در Toobit پیدا نشد)")
+        other_jobs=[]
+        for base in CRYPTO:
+            if base == "BTC":
+                continue
+            requested = base + "USDT"
+            resolved = resolve_toobit_symbol(requested, cmap)
+            if not resolved:
+                missing.append(f"{requested} (قرارداد فعال در Toobit پیدا نشد)")
+                continue
+            for tf in TIMEFRAMES:
+                other_jobs.append((requested, base, "toobit", resolved, tf))
+        for requested, fa in TRADFI:
+            resolved=resolve_toobit_symbol(requested,cmap)
+            if not resolved:
+                missing.append(f"{requested} (در فهرست قراردادهای فعال Toobit پیدا نشد)")
+                continue
+            for tf in TIMEFRAMES:
+                other_jobs.append((requested, fa, "toobit", resolved, tf))
+    except Exception as e:
+        missing.append(f"Toobit instruments: {e}")
+        other_jobs=[]
+
+    sent=0; checked=0
+    def process_batch(batch):
+        nonlocal sent, checked
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            future_map={pool.submit(scan_one,*job,now):job for job in batch}
+            for fut in as_completed(future_map):
+                job=future_map[fut]
+                try:
+                    symbol,label,tf,sig,closed,source,source_symbol=fut.result(); checked+=1
+                except Exception as e:
+                    missing.append(f"{job[0]} {job[4]}: {str(e)[:120]}")
+                    continue
+                if not sig: continue
+                key=f"{symbol}:{tf}"
+                event_id=str(sig["ts"])
+                if state.get(key)==event_id: continue
+                text=build_message(sig,label,symbol,source)
+                signal_id=f"{symbol}:{tf}:{sig['ts']}"
+                if dry:
+                    print(text, "\n"+"-"*36); continue
+                photo=None
+                try: photo=make_chart(closed,sig,f"{label} ({symbol})")
+                except Exception as e: print("chart generation failed:",e)
+                pending_item = {
+                    "symbol": symbol, "label": label, "tf": tf,
+                    "side": sig["side"], "kind": sig["kind"],
+                    "entry": sig["entry"], "sl": sig["sl"],
+                    "tp1": sig["tp1"], "tp2": sig["tp2"],
+                    "source_symbol": source_symbol, "source": source,
+                    "created_at": int(time.time()),
+                }
+                state.setdefault("pending", {})[signal_id] = pending_item
+                if tg_send(token,chat_id,text,photo,signal_keyboard(signal_id)):
+                    state[key]=event_id; sent+=1
+                else:
+                    state.setdefault("pending", {}).pop(signal_id, None)
+
+    # Do not let a large market batch delay BTC signal processing.
+    process_batch(jobs)
+    process_batch(other_jobs)
+    if not dry: save_state(state)
+    print(f"checked: {checked}/{len(jobs)+len(other_jobs)} | alerts sent: {sent}")
+    if missing: print("unavailable/errors:\n- "+"\n- ".join(missing[:50]))
 
 
-# --------------------------------------------------------------------------
-# Offline self test
-# --------------------------------------------------------------------------
 def selftest():
-    random.seed(7)
-    now = 1_800_000_000 - (1_800_000_000 % TF_SEC) + 30  # 30s after a candle closes
-    rows, price, t = [], 100.0, now - TF_SEC * 400
-    while t + TF_SEC <= now - 2 * TF_SEC:
-        o = price
-        c = o * (1 + random.uniform(-0.004, 0.004))
-        h = max(o, c) * (1 + random.uniform(0, 0.003))
-        l = min(o, c) * (1 - random.uniform(0, 0.003))
-        rows.append((t, o, h, l, c))
-        price, t = c, t + TF_SEC
-    # doji: body = 0.5% of range ; then bullish full body 90% of range
-    o = price
-    rows.append((t, o, o * 1.01, o * 0.99, o * 1.0001)); t += TF_SEC      # range 2%, body 0.01% -> 0.5%
-    o2 = rows[-1][4]
-    rows.append((t, o2, o2 * 1.03, o2 * 0.9995, o2 * 1.0285)); t += TF_SEC  # body ~ 96% of range
-    rows.append((t, rows[-1][4], rows[-1][4] * 1.001, rows[-1][4] * 0.999, rows[-1][4]))  # unfinished candle
-    assert rows[-1][0] + TF_SEC > now
+    # Geometry checks.
+    assert classify_candle((0,100,100.2,97,100.1,1)) == "HAMMER"
+    assert classify_candle((0,100,103,99.8,100.1,1)) == "SHOOTING_STAR"
+    assert classify_candle((0,100,101,99,100.8,1)) is None
 
-    # 1) exact boundaries
-    assert abs(body_ratio((0, 100, 110, 100, 108)) - 0.8) < 1e-9
-    assert abs(body_ratio((0, 100, 102, 98, 100.04)) - 0.01) < 1e-9
-    # 2) EMA sanity
-    e = ema_series([1.0] * 30, 20)
-    assert e[19] == 1.0 and abs(e[-1] - 1.0) < 1e-12 and e[18] is None
-    # 3) signal found, with S/R
-    sigs, closed, emas = find_signals(rows, now)
-    assert len(sigs) == 1, sigs
-    s = sigs[0]
-    assert s["up"] and s["body_pct"] >= 80 and s["doji_pct"] <= 1
-    assert s["support"] is None or s["support"][1] < s["close"]
-    assert s["resistance"] is None or s["resistance"][1] > s["close"]
-    assert s["trend"] in ("with", "counter") and s["rsi"] is not None and set(s["htf"]) == {"1H", "4H"}
-    # htf direction: 4 closed 15m candles inside one hour, all rising -> +1
-    base = 3600 * 1000
-    hr = [(base + i * TF_SEC, 10 + i, 11 + i, 9 + i, 10.5 + i) for i in range(4)]
-    assert htf_direction(hr + [(base + 3600, 1, 1, 1, 1)], 3600, base + 3600) == 1
-    assert htf_direction(hr, 3600, base + 3000) == 0   # bucket not finished yet
-    # RSI: strictly rising series -> 100
-    assert rsi_series([float(i) for i in range(40)])[-1] == 100.0
-    print(build_message(s, "TEST", "Selftest"))
-    # 4) a bearish version and a non-signal
-    bad = rows[:-2] + [(rows[-3][0] + TF_SEC, rows[-3][4], rows[-3][4] * 1.02, rows[-3][4] * 0.98, rows[-3][4] * 1.01), rows[-1]]
-    assert find_signals(bad, now)[0] == []
-    # 5) chart renders
-    png = make_chart("TEST", closed, emas, s)
-    Path("selftest_chart.png").write_bytes(png)
-    print(f"\nSELFTEST OK  (chart bytes: {len(png)})")
+    # Two consecutive hammers after a falling trend must create one LONG setup.
+    rows=[]; t=1_800_000_000-30*900; price=120.0
+    for _ in range(12):
+        op=price; cl=price*0.99
+        rows.append((t,op,max(op,cl)*1.001,min(op,cl)*0.999,cl,1000.0))
+        price=cl; t+=900
+    for _ in range(2):
+        op=price; cl=price*1.001; lo=price*0.975; hi=cl*1.001
+        rows.append((t,op,hi,lo,cl,1200.0)); price=cl; t+=900
+    sig, closed=detect_pattern(rows,"15m",now=t)
+    assert sig is not None and sig["kind"] == "HAMMER" and sig["side"] == "LONG"
+    assert sig["count"] == 2 and sig["tp1"] > sig["entry"] > sig["sl"]
+    assert sig["tp1"] > sig["entry"] and sig["tp2"] > sig["tp1"]
+    assert sig["sl"] < sig["entry"] and sig.get("target_basis")
+
+    # Two consecutive shooting stars after an uptrend must create one SHORT setup.
+    rows=[]; t=1_800_000_000-30*3600; price=80.0
+    for _ in range(12):
+        op=price; cl=price*1.01
+        rows.append((t,op,max(op,cl)*1.001,min(op,cl)*0.999,cl,1000.0))
+        price=cl; t+=3600
+    for _ in range(2):
+        op=price; cl=price*0.999; hi=price*1.025; lo=cl*0.999
+        rows.append((t,op,hi,lo,cl,1200.0)); price=cl; t+=3600
+    sig, closed=detect_pattern(rows,"1h",now=t)
+    assert sig is not None and sig["kind"] == "SHOOTING_STAR" and sig["side"] == "SHORT"
+    assert sig["tp1"] < sig["entry"] < sig["sl"]
+    # BTC context must produce a daily bias without affecting pattern detection.
+    context_rows=[]; t=1_800_000_000-240*86400; price=50000.0
+    for i in range(240):
+        op=price; cl=price*(1.001 if i % 3 else 0.999)
+        context_rows.append((t,op,max(op,cl)*1.001,min(op,cl)*0.999,cl,1000.0))
+        price=cl; t+=86400
+    snap=btc_timeframe_snapshot(context_rows, "1d", now=t)
+    assert snap["tf"] == "1d" and snap["bias"] in ("صعودی", "نزولی", "خنثی / ترکیبی")
+    assert snap["ema200"] > 0 and snap["close"] > 0
+    print("SELFTEST OK: pattern geometry, trend, Entry/SL/TP, and isolated BTC 1D context")
 
 
-if __name__ == "__main__":
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--ping", action="store_true")
-    ap.add_argument("--selftest", action="store_true")
-    a = ap.parse_args()
-    if a.selftest:
-        selftest()
+if __name__=="__main__":
+    p=argparse.ArgumentParser(); p.add_argument("--dry-run",action="store_true"); p.add_argument("--ping",action="store_true"); p.add_argument("--selftest",action="store_true")
+    a=p.parse_args()
+    if a.selftest: selftest()
     elif a.ping:
-        ok = tg_send(os.environ["TELEGRAM_TOKEN"], os.environ["TELEGRAM_CHAT_ID"],
-                     "✅ ربات اسکنر دوجی/فول‌بادی وصل است.")
-        print("sent" if ok else "failed")
-    else:
-        run(dry=a.dry_run)
+        tg_send(os.environ["TELEGRAM_TOKEN"],os.environ["TELEGRAM_CHAT_ID"],"✅ ربات جدید چکش و ستاره دنباله‌دار متصل است.")
+    else: run(a.dry_run)
