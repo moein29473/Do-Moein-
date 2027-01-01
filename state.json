@@ -2,10 +2,11 @@
   "NEARUSDT:1d": "1798675200",
   "OKBUSDT:4h": "1798747200",
   "TAOUSDT:4h": "1798776000",
+  "XAGUSDT:4h": "1798804800",
   "XAUUSDT:4h": "1798776000",
   "active": {},
   "awaiting_entry": {},
-  "btc_report_ts": 1798815912,
+  "btc_report_ts": 1798821167,
   "pending": {
     "NEARUSDT:1d:1798675200": {
       "created_at": 1798764614,
@@ -48,6 +49,20 @@
       "tf": "4h",
       "tp1": 164.88,
       "tp2": 168.96
+    },
+    "XAGUSDT:4h:1798804800": {
+      "created_at": 1798821174,
+      "entry": 42.38,
+      "kind": "HAMMER",
+      "label": "نقره",
+      "side": "LONG",
+      "sl": 42.229885714285714,
+      "source": "Toobit USDT-M",
+      "source_symbol": "XAG-SWAP-USDT",
+      "symbol": "XAGUSDT",
+      "tf": "4h",
+      "tp1": 42.88,
+      "tp2": 43.026071428571434
     },
     "XAUUSDT:4h:1798776000": {
       "created_at": 1798792474,
