@@ -1,7 +1,38 @@
 {
+  "NEARUSDT:1d": "1798675200",
+  "OKBUSDT:4h": "1798747200",
   "active": {},
   "awaiting_entry": {},
-  "btc_report_ts": 1798759633,
-  "pending": {},
+  "btc_report_ts": 1798764609,
+  "pending": {
+    "NEARUSDT:1d:1798675200": {
+      "created_at": 1798764614,
+      "entry": 2.5,
+      "kind": "SHOOTING_STAR",
+      "label": "NEAR",
+      "side": "SHORT",
+      "sl": 2.718365714285714,
+      "source": "Toobit USDT-M",
+      "source_symbol": "NEAR-SWAP-USDT",
+      "symbol": "NEARUSDT",
+      "tf": "1d",
+      "tp1": 2.119,
+      "tp2": 2.03
+    },
+    "OKBUSDT:4h:1798747200": {
+      "created_at": 1798764615,
+      "entry": 90.54,
+      "kind": "SHOOTING_STAR",
+      "label": "OKB",
+      "side": "SHORT",
+      "sl": 92.4148,
+      "source": "Toobit USDT-M",
+      "source_symbol": "OKB-SWAP-USDT",
+      "symbol": "OKBUSDT",
+      "tf": "4h",
+      "tp1": 86.16,
+      "tp2": 85.18
+    }
+  },
   "pending_advice": {}
 }
