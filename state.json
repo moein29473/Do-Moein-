@@ -1,13 +1,44 @@
 {
+  "AAVEUSDT:4h": "1798819200",
+  "ETHUSDT:4h": "1798819200",
   "NEARUSDT:1d": "1798675200",
   "OKBUSDT:4h": "1798747200",
+  "SOLUSDT:4h": "1798819200",
   "TAOUSDT:4h": "1798776000",
   "XAGUSDT:4h": "1798804800",
   "XAUUSDT:4h": "1798776000",
   "active": {},
   "awaiting_entry": {},
-  "btc_report_ts": 1798830795,
+  "btc_report_ts": 1798835185,
   "pending": {
+    "AAVEUSDT:4h:1798819200": {
+      "created_at": 1798835192,
+      "entry": 96.32,
+      "kind": "SHOOTING_STAR",
+      "label": "AAVE",
+      "side": "SHORT",
+      "sl": 99.15237142857143,
+      "source": "Toobit USDT-M",
+      "source_symbol": "AAVE-SWAP-USDT",
+      "symbol": "AAVEUSDT",
+      "tf": "4h",
+      "tp1": 94.41,
+      "tp2": 92.84
+    },
+    "ETHUSDT:4h:1798819200": {
+      "created_at": 1798835190,
+      "entry": 1608.81,
+      "kind": "SHOOTING_STAR",
+      "label": "ETH",
+      "side": "SHORT",
+      "sl": 1629.4607428571428,
+      "source": "Toobit USDT-M",
+      "source_symbol": "ETH-SWAP-USDC",
+      "symbol": "ETHUSDT",
+      "tf": "4h",
+      "tp1": 1575.13,
+      "tp2": 1550.58
+    },
     "NEARUSDT:1d:1798675200": {
       "created_at": 1798764614,
       "entry": 2.5,
@@ -35,6 +66,20 @@
       "tf": "4h",
       "tp1": 86.16,
       "tp2": 85.18
+    },
+    "SOLUSDT:4h:1798819200": {
+      "created_at": 1798835191,
+      "entry": 60.68,
+      "kind": "SHOOTING_STAR",
+      "label": "SOL",
+      "side": "SHORT",
+      "sl": 61.36342857142857,
+      "source": "Toobit USDT-M",
+      "source_symbol": "SOL-SWAP-USDC",
+      "symbol": "SOLUSDT",
+      "tf": "4h",
+      "tp1": 59.54,
+      "tp2": 59.22035714285714
     },
     "TAOUSDT:4h:1798776000": {
       "created_at": 1798792473,
