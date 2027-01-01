@@ -1,6 +1,8 @@
 {
   "NEARUSDT:1d": "1798675200",
   "OKBUSDT:4h": "1798747200",
+  "TAOUSDT:4h": "1798776000",
+  "XAUUSDT:4h": "1798776000",
   "active": {},
   "awaiting_entry": {},
   "btc_report_ts": 1798789395,
@@ -32,6 +34,34 @@
       "tf": "4h",
       "tp1": 86.16,
       "tp2": 85.18
+    },
+    "TAOUSDT:4h:1798776000": {
+      "created_at": 1798792473,
+      "entry": 154.87,
+      "kind": "HAMMER",
+      "label": "TAO",
+      "side": "LONG",
+      "sl": 151.85474285714287,
+      "source": "Toobit USDT-M",
+      "source_symbol": "TAO-SWAP-USDT",
+      "symbol": "TAOUSDT",
+      "tf": "4h",
+      "tp1": 164.88,
+      "tp2": 168.96
+    },
+    "XAUUSDT:4h:1798776000": {
+      "created_at": 1798792474,
+      "entry": 3584.33,
+      "kind": "SHOOTING_STAR",
+      "label": "طلا",
+      "side": "SHORT",
+      "sl": 3589.0929142857144,
+      "source": "Toobit USDT-M",
+      "source_symbol": "XAU-SWAP-USDT",
+      "symbol": "XAUUSDT",
+      "tf": "4h",
+      "tp1": 3575.32,
+      "tp2": 3568.9389285714287
     }
   },
   "pending_advice": {}
