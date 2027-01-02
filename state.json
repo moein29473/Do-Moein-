@@ -6,6 +6,7 @@
   "ETHUSDT:4h": "1798848000",
   "LINKUSDT:4h": "1798848000",
   "NEARUSDT:1d": "1798675200",
+  "NEARUSDT:4h": "1798876800",
   "OKBUSDT:4h": "1798747200",
   "SOLUSDT:4h": "1798819200",
   "TAOUSDT:4h": "1798776000",
@@ -14,7 +15,7 @@
   "XMRUSDT:4h": "1798848000",
   "active": {},
   "awaiting_entry": {},
-  "btc_report_ts": 1798888592,
+  "btc_report_ts": 1798892360,
   "pending": {
     "AAVEUSDT:4h:1798819200": {
       "created_at": 1798835192,
@@ -127,6 +128,20 @@
       "tf": "1d",
       "tp1": 2.119,
       "tp2": 2.03
+    },
+    "NEARUSDT:4h:1798876800": {
+      "created_at": 1798892366,
+      "entry": 2.471,
+      "kind": "HAMMER",
+      "label": "NEAR",
+      "side": "LONG",
+      "sl": 2.400068571428571,
+      "source": "Toobit USDT-M",
+      "source_symbol": "NEAR-SWAP-USDT",
+      "symbol": "NEARUSDT",
+      "tf": "4h",
+      "tp1": 2.698,
+      "tp2": 2.741
     },
     "OKBUSDT:4h:1798747200": {
       "created_at": 1798764615,
