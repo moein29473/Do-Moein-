@@ -1,15 +1,20 @@
 {
   "AAVEUSDT:4h": "1798819200",
-  "ETHUSDT:4h": "1798819200",
+  "BNBUSDT:4h": "1798848000",
+  "BTCUSDT:4h": "1798848000",
+  "DOGEUSDT:4h": "1798848000",
+  "ETHUSDT:4h": "1798848000",
+  "LINKUSDT:4h": "1798848000",
   "NEARUSDT:1d": "1798675200",
   "OKBUSDT:4h": "1798747200",
   "SOLUSDT:4h": "1798819200",
   "TAOUSDT:4h": "1798776000",
   "XAGUSDT:4h": "1798804800",
   "XAUUSDT:4h": "1798776000",
+  "XMRUSDT:4h": "1798848000",
   "active": {},
   "awaiting_entry": {},
-  "btc_report_ts": 1798858946,
+  "btc_report_ts": 1798864169,
   "pending": {
     "AAVEUSDT:4h:1798819200": {
       "created_at": 1798835192,
@@ -25,6 +30,48 @@
       "tp1": 94.41,
       "tp2": 92.84
     },
+    "BNBUSDT:4h:1798848000": {
+      "created_at": 1798864175,
+      "entry": 449.08,
+      "kind": "HAMMER",
+      "label": "BNB",
+      "side": "LONG",
+      "sl": 440.1511428571429,
+      "source": "Toobit USDT-M",
+      "source_symbol": "BNB-SWAP-USDT",
+      "symbol": "BNBUSDT",
+      "tf": "4h",
+      "tp1": 457.64,
+      "tp2": 459.4917857142857
+    },
+    "BTCUSDT:4h:1798848000": {
+      "created_at": 1798864173,
+      "entry": 47221.6,
+      "kind": "HAMMER",
+      "label": "بیت‌کوین",
+      "side": "LONG",
+      "sl": 46225.352857142854,
+      "source": "Toobit USDT-M",
+      "source_symbol": "BTC-SWAP-USDC",
+      "symbol": "BTCUSDT",
+      "tf": "4h",
+      "tp1": 47350.3,
+      "tp2": 47591.64821428572
+    },
+    "DOGEUSDT:4h:1798848000": {
+      "created_at": 1798864176,
+      "entry": 0.04377,
+      "kind": "HAMMER",
+      "label": "DOGE",
+      "side": "LONG",
+      "sl": 0.042927514285714286,
+      "source": "Toobit USDT-M",
+      "source_symbol": "DOGE-SWAP-USDC",
+      "symbol": "DOGEUSDT",
+      "tf": "4h",
+      "tp1": 0.04781,
+      "tp2": 0.04806517857142857
+    },
     "ETHUSDT:4h:1798819200": {
       "created_at": 1798835190,
       "entry": 1608.81,
@@ -38,6 +85,34 @@
       "tf": "4h",
       "tp1": 1575.13,
       "tp2": 1550.58
+    },
+    "ETHUSDT:4h:1798848000": {
+      "created_at": 1798864174,
+      "entry": 1542.28,
+      "kind": "HAMMER",
+      "label": "ETH",
+      "side": "LONG",
+      "sl": 1518.7694857142858,
+      "source": "Toobit USDT-M",
+      "source_symbol": "ETH-SWAP-USDC",
+      "symbol": "ETHUSDT",
+      "tf": "4h",
+      "tp1": 1580.88,
+      "tp2": 1589.0685714285714
+    },
+    "LINKUSDT:4h:1798848000": {
+      "created_at": 1798864177,
+      "entry": 7.154,
+      "kind": "HAMMER",
+      "label": "LINK",
+      "side": "LONG",
+      "sl": 7.028968571428571,
+      "source": "Toobit USDT-M",
+      "source_symbol": "LINK-SWAP-USDC",
+      "symbol": "LINKUSDT",
+      "tf": "4h",
+      "tp1": 7.661,
+      "tp2": 7.752
     },
     "NEARUSDT:1d:1798675200": {
       "created_at": 1798764614,
@@ -122,6 +197,20 @@
       "tf": "4h",
       "tp1": 3575.32,
       "tp2": 3568.9389285714287
+    },
+    "XMRUSDT:4h:1798848000": {
+      "created_at": 1798864176,
+      "entry": 387.01,
+      "kind": "HAMMER",
+      "label": "XMR",
+      "side": "LONG",
+      "sl": 381.1283142857143,
+      "source": "Toobit USDT-M",
+      "source_symbol": "XMR-SWAP-USDT",
+      "symbol": "XMRUSDT",
+      "tf": "4h",
+      "tp1": 391.55,
+      "tp2": 393.40767857142856
     }
   },
   "pending_advice": {}
